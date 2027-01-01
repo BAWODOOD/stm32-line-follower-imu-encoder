@@ -234,7 +234,8 @@ static void steering_loop(void)
     float e = Position();
 
     const float ei_max = (TURN_KI > 0.0f) ? (TURN_I_LIMIT / TURN_KI) : 0.0f;
-    if (lost_ms == 0u) e_int += e * dt;          /* no integrating while the line is lost */
+    if (lost_ms == 0u && fabsf(e) < 3.0f) e_int += e * dt;   /* no integrating while the line is lost or stuck on an outer sensor (windup made it overshoot) */
+    else if (lost_ms > 0u) e_int *= 0.95f;                  /* forget the old curve while searching */
     if (e_int >  ei_max) e_int =  ei_max;
     if (e_int < -ei_max) e_int = -ei_max;
 
@@ -246,6 +247,8 @@ static void steering_loop(void)
     if (lost && lost_ms < DROPOUT_MS) return;                    /* short dropout: keep the last wheel commands */
     bool search = lost;                                          /* lost for longer than a dropout */
     spinning = search;                                           /* for telemetry (p flag) */
+    bool searching_prev = search_prev_flag;
+    search_prev_flag = search;
 
     if (search) {
         corner_hold = CORNER_HOLD_MS;
@@ -260,11 +263,19 @@ static void steering_loop(void)
 
     float wl, wr;
     if (search) {
-        float t    = (float)(lost_ms - DROPOUT_MS) * 0.001f;     /* seconds since the search began */
+        uint32_t ts = lost_ms - DROPOUT_MS;                      /* ms since the search began */
+        /* Sweep: first towards the side the line was last seen. If the robot has turned SEARCH_SWEEP_RAD that way without
+           finding it, reverse and sweep the other way up to the same angle, and so on. The angle limit (not a time) keeps
+           the robot from turning all the way round and driving back along the track. */
+        if (!searching_prev) sweep_sign = (e > 0.0f) ? 1 : -1;   /* +1: turn right, -1: turn left */
+        float turned = -corner_ang;                              /* net angle since the last stable following, + = turned right */
+        if (sweep_sign > 0 && turned >=  SEARCH_SWEEP_RAD) sweep_sign = -1;
+        else if (sweep_sign < 0 && turned <= -SEARCH_SWEEP_RAD) sweep_sign = 1;
+        float dir  = (float)sweep_sign;
+        float t    = (float)ts * 0.001f;                         /* seconds lost: the turn tightens a little with time */
         float fwd  = SEARCH_FWD;
         float trn  = SEARCH_TURN + SEARCH_TURN_RAMP * t;
         if (trn > SEARCH_TURN_MAX) trn = SEARCH_TURN_MAX;
-        float dir  = (e > 0.0f) ? 1.0f : -1.0f;                  /* +1: line left to the right, turn right */
         wl = fwd + dir * trn;
         wr = fwd - dir * trn;
     } else {
@@ -398,7 +409,7 @@ static void set_start(bool on)
 {
     start_on = on;
     if (on) {
-        e_int = 0.0f; heading = 0.0f; lost_ms = 0; last_e = 0.0f; game_mode = 0; corner_ms = 0u; corner_ang = 0.0f; corner_hold = 0u; edge_side = 0; seen_e = 0.0f; spinning = false; follow_ms = 0u; wide_ms = 10000u;
+        e_int = 0.0f; heading = 0.0f; lost_ms = 0; last_e = 0.0f; game_mode = 0; corner_ms = 0u; corner_ang = 0.0f; corner_hold = 0u; edge_side = 0; seen_e = 0.0f; spinning = false; follow_ms = 0u; search_prev_flag = false; sweep_sign = 1; wide_ms = 10000u;
     } else {
         stop_all();
     }

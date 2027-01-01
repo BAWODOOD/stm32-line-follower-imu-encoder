@@ -61,7 +61,7 @@ extern UART_HandleTypeDef huart1;
 #define HEADING_TAU_S      1.0f      /* leak time constant of the integrated heading */
 
 /* Behaviour */
-#define LINE_LOST_STOP_MS  1500u
+#define LINE_LOST_STOP_MS  3600u
 #define TELEMETRY_MS       120u
 
 #define TURN_KP2           0.20f     /* extra gain that grows with |e|: e*|e|*KP2, small on straights, strong on curves */
@@ -73,13 +73,14 @@ extern UART_HandleTypeDef huart1;
 #define SEARCH_TURN        4.5f      /* line lost: differential, each wheel +-, rad/s. 4.5 is about 2.3 rad/s of turning */
 #define SEARCH_TURN_RAMP   1.0f      /* the turn grows by this much per second of lost line */
 #define SEARCH_TURN_MAX    5.5f
+#define SEARCH_SWEEP_RAD   2.0f      /* a search turns at most this far (about 115 deg) each way from where it started, then reverses */
 #define W_FOLLOW_MAX       7.5f      /* no wheel above this while following */
 #define SLOW_PER_E         0.20f     /* base speed drops by this fraction per unit of |e| */
 #define CORNER_KG          1.0f      /* braking of the leftover spin after the corner, turn per rad/s of gyro */
 #define DROPOUT_MS         60u       /* a loss shorter than this is a dropout: keep the last wheel commands */
 #define SHARP_WINDOW_MS    500u      /* a sample with 3 or more sensors black counts as a sharp corner for this long */
-#define CORNER_MAX_MS      2500u     /* give up: stay at a corner (line lost) longer than this */
-#define CORNER_MAX_RAD     2.4f      /* give up: turned more than this (about 137 deg) without finding the line = end of track */
+#define CORNER_MAX_MS      4000u     /* give up: stay at a corner (line lost) longer than this */
+#define CORNER_MAX_RAD     3.2f      /* give up: turned more than this (about 137 deg) without finding the line = end of track */
 
 /* ======================= Internal types ======================= */
 
@@ -104,6 +105,8 @@ extern UART_HandleTypeDef huart1;
 
 static uint32_t corner_hold;
 static uint32_t wide_ms;       /* time since 3 or more sensors saw black at once (capped) */
+static bool     search_prev_flag;   /* the previous steering cycle was a search */
+static int8_t   sweep_sign;         /* current search direction: +1 right, -1 left */
 static bool     spinning;      /* a corner spin is in progress */
 static uint32_t follow_ms;     /* time spent following since the last spin */
 static uint8_t  sens_bits;      /* S1..S4 as bits 3..0, for telemetry */
