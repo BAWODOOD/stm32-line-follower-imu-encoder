@@ -83,12 +83,13 @@ extern UART_HandleTypeDef huart1;
 
 #define BASE_W             6.0f
 #define TURN_KP            0.28f     /* rad/s per sensor unit */
-#define TURN_KI            0.0f      /* rad/s per (unit * s) */
+#define TURN_KI            0.05f      /* rad/s per (unit * s) */
 #define TURN_KD_H          6.1f      /* rad/s per rad of gyro heading (= Kd * v) */
 #define TURN_BOOST         3.5f
 #define TURN_I_LIMIT       1.0f      /* rad/s */
 
 static uint32_t corner_hold;
+static int8_t   edge_side;
 static uint32_t corner_ms;
 static float    corner_ang;
 

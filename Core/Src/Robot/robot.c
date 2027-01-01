@@ -191,6 +191,7 @@ static float Position(void)
     int sum = S1 + S2 + S3 + S4;
     if (sum == 0) {
         lost_ms += 20u;
+        if (edge_side != 0) return (edge_side > 0) ? 3.0f : -3.0f;
         return (last_e > 0.0f) ? 3.0f : -3.0f;
     }
     lost_ms = 0;
@@ -366,7 +367,7 @@ static void set_start(bool on)
 {
     start_on = on;
     if (on) {
-        e_int = 0.0f; heading = 0.0f; lost_ms = 0; last_e = 0.0f; game_mode = 0; corner_ms = 0u; corner_ang = 0.0f; corner_hold = 0u;
+        e_int = 0.0f; heading = 0.0f; lost_ms = 0; last_e = 0.0f; game_mode = 0; corner_ms = 0u; corner_ang = 0.0f; corner_hold = 0u; edge_side = 0;
     } else {
         stop_all();
     }
