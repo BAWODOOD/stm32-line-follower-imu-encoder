@@ -80,6 +80,9 @@ extern UART_HandleTypeDef huart1;
 
 #define STALL_RAMP         1500.0f   /* duty per second added while a wheel is stalled */
 #define STALL_TICKS        15u       /* 10 ms ticks without encoder pulses before the ramp starts */
+#define REV_DUTY           600.0f    /* duty while a wheel brakes to reverse */
+#define REV_DONE_W         1.0f      /* below this speed the wheel has stopped and starts the other way */
+#define REV_MIN_REF        3.0f      /* only brake for real reversals, not for a small negative reference */
 
 #define BASE_W             6.0f
 #define TURN_KP            0.28f     /* rad/s per sensor unit */
@@ -87,12 +90,6 @@ extern UART_HandleTypeDef huart1;
 #define TURN_KD_H          6.1f      /* rad/s per rad of gyro heading (= Kd * v) */
 #define TURN_BOOST         3.5f
 #define TURN_I_LIMIT       1.0f      /* rad/s */
-
-static uint32_t corner_hold;
-static int8_t   edge_side;
-static uint32_t corner_ms;
-static float    corner_ang;
-
 
 typedef struct {
     TIM_HandleTypeDef *pwm_tim;
@@ -139,6 +136,14 @@ static volatile uint8_t  imu_flag;
 static uint8_t           rx_byte;
 static volatile uint8_t  rx_buf[32];              /* received commands, filled by the interrupt */
 static volatile uint8_t  rx_head, rx_tail;
+
+static uint32_t corner_hold;
+static int8_t   edge_side;
+static bool     spinning;      /* a corner spin is in progress */
+static int8_t   spin_dir;      /* latched direction of the current spin: +1 right, -1 left */
+static uint32_t corner_ms;
+static float    corner_ang;
+
 
 static bool     start_on;          /* line-following enabled */
 static uint8_t  mode;              /* 0 = line following, 1 = Bluetooth */

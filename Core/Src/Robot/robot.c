@@ -131,6 +131,7 @@ static void speed_loop(void)
     bool active = (mode == 1u) || start_on;
 
     static uint16_t stall_cnt[2];
+    static bool rev_brake[2];
 
     for (int i = 0; i < 2; i++) {
         Wheel *w = &wheel[i];
@@ -141,16 +142,26 @@ static void speed_loop(void)
         float rm = fabsf(w->ref);
         if (!active || rm < W_STOP) {
             wheel_stop(w);
+            rev_brake[i] = false;
             stall_cnt[i] = 0u;
             continue;
         }
 
         int8_t dir = (w->ref >= 0.0f) ? 1 : -1;
         if (dir != w->dir) {
-            w->dir = dir;
-            w->integ = 0.0f;
-            wheel_dir_pins(w, dir);
+        	 w->dir = dir;
+        	 w->integ = 0.0f;
+        	 wheel_dir_pins(w, dir);
+        	 rev_brake[i] = (w->meas > 2.0f) && (rm >= REV_MIN_REF);   /* still turning the old way: brake first */
         }
+        if (rev_brake[i]) {
+			if (w->meas < REV_DONE_W) {
+				rev_brake[i] = false;                /* stopped: now start the new direction */
+			} else {
+				__HAL_TIM_SET_COMPARE(w->pwm_tim, w->pwm_ch, (uint32_t)REV_DUTY);
+				continue;
+			}
+		}
 
         float e = rm - w->meas;
         if (s > 0.0f) {
@@ -196,8 +207,8 @@ static float Position(void)
     }
     lost_ms = 0;
 
-    if (S4 + S1 == 2)      game_mode = 1;
-    else if (S2 + S3 == 2) game_mode = 0;
+    if (S1 && !S4)      edge_side = -1;      /* outer-left sensor saw the line last */
+    else if (S4 && !S1) edge_side =  1;      /* outer-right sensor saw the line last */
 
     return ((float)S1 * -3.0f + (float)S2 * -1.0f + (float)S3 * 1.0f + (float)S4 * 3.0f) / (float)sum;
 }
@@ -215,28 +226,36 @@ static void steering_loop(void)
     if (e_int >  ei_max) e_int =  ei_max;
     if (e_int < -ei_max) e_int = -ei_max;
 
-//    bool corner = (e >= 3.0f) || (e <= -3.0f);   /* only the outer sensor sees the line, or the line is lost */
-    /* A corner is only when the line is really gone (all four sensors off), not when just an outer
-           sensor sees it: that is the robot drifting and must be steered back, not spun. */
-	bool lost   = (lost_ms > 0u);
-	bool corner = (lost_ms >= CORNER_LOST_MS);
-	if (lost && !corner) return;                 /* short dropout: keep the last wheel commands */
 
-    if (corner) {
-        corner_hold = CORNER_HOLD_MS;
-        corner_ms  += 20u;
-        corner_ang += gyro_rad * dt;
-    } else {
-        corner_ms  = 0u;
-        corner_ang = 0.0f;
-        if (corner_hold > 0u) corner_hold = (corner_hold > 20u) ? (corner_hold - 20u) : 0u;
+    /* A corner starts only when the line is really gone (all four sensors off for CORNER_LOST_MS).
+       Once started, the robot keeps spinning in the same direction until an inner sensor sees the line,
+       even if an outer sensor flickers on and off meanwhile. */
+    bool lost = (lost_ms > 0u);
+    if (lost && !spinning && lost_ms < CORNER_LOST_MS) return;   /* short dropout: keep the last wheel commands */
+    if (!spinning && lost_ms >= CORNER_LOST_MS) {
+        spinning = true;
+        spin_dir = (e > 0.0f) ? 1 : -1;                          /* latch the direction when the spin starts */
+    } else if (spinning && !lost && e > -3.0f && e < 3.0f) {
+        spinning = false;                                        /* an inner sensor sees the line: spin over */
     }
 
-    float wl, wr;
+    bool corner = spinning;
+
+	if (corner) {
+		corner_hold = CORNER_HOLD_MS;
+		corner_ms  += 20u;
+		corner_ang += gyro_rad * dt;
+	} else {
+		corner_ms  = 0u;
+		corner_ang = 0.0f;
+		if (corner_hold > 0u) corner_hold = (corner_hold > 20u) ? (corner_hold - 20u) : 0u;
+	}
+
+	float wl, wr;
     if (corner) {
         /* Spin on the spot: wheels opposite, so the robot turns about its axle and does not swing wide.
            Both wheels are above the stall speed, so neither one sticks. */
-        float s = (e > 0.0f) ? CORNER_SPIN_W : -CORNER_SPIN_W;
+    	float s = (float)spin_dir * CORNER_SPIN_W;
         wl =  s;
         wr = -s;
     } else {
@@ -367,7 +386,7 @@ static void set_start(bool on)
 {
     start_on = on;
     if (on) {
-        e_int = 0.0f; heading = 0.0f; lost_ms = 0; last_e = 0.0f; game_mode = 0; corner_ms = 0u; corner_ang = 0.0f; corner_hold = 0u; edge_side = 0;
+        e_int = 0.0f; heading = 0.0f; lost_ms = 0; last_e = 0.0f; game_mode = 0; corner_ms = 0u; corner_ang = 0.0f; corner_hold = 0u; edge_side = 0; spinning = false; spin_dir = 0;
     } else {
         stop_all();
     }
