@@ -131,7 +131,8 @@ static void speed_loop(void)
     bool active = (mode == 1u) || start_on;
 
     static uint16_t stall_cnt[2];
-    static bool rev_brake[2];
+    static bool     rev_brake[2];
+    static uint8_t  rev_cnt[2];
 
     for (int i = 0; i < 2; i++) {
         Wheel *w = &wheel[i];
@@ -142,29 +143,31 @@ static void speed_loop(void)
         float rm = fabsf(w->ref);
         if (!active || rm < W_STOP) {
             wheel_stop(w);
-            rev_brake[i] = false;
             stall_cnt[i] = 0u;
+            rev_brake[i] = false;
             continue;
         }
 
         int8_t dir = (w->ref >= 0.0f) ? 1 : -1;
         if (dir != w->dir) {
-        	 w->dir = dir;
-        	 w->integ = 0.0f;
-        	 wheel_dir_pins(w, dir);
-        	 rev_brake[i] = (w->meas > 2.0f) && (rm >= REV_MIN_REF);   /* still turning the old way: brake first */
+            w->dir = dir;
+            w->integ = 0.0f;
+            wheel_dir_pins(w, dir);
+            rev_brake[i] = (w->meas > 2.0f) && (rm >= REV_MIN_REF);   /* still turning the old way: brake first */
+            rev_cnt[i]   = 0u;
         }
         if (rev_brake[i]) {
-			if (w->meas < REV_DONE_W) {
-				rev_brake[i] = false;                /* stopped: now start the new direction */
-			} else {
-				__HAL_TIM_SET_COMPARE(w->pwm_tim, w->pwm_ch, (uint32_t)REV_DUTY);
-				continue;
-			}
-		}
+            if (w->meas < REV_DONE_W || ++rev_cnt[i] > REV_MAX_TICKS) {
+                rev_brake[i] = false;                /* stopped (or timed out): now run the normal speed loop */
+            } else {
+                __HAL_TIM_SET_COMPARE(w->pwm_tim, w->pwm_ch, (uint32_t)REV_DUTY);
+                continue;
+            }
+        }
 
         float e = rm - w->meas;
         if (s > 0.0f) {
+            if (stall_cnt[i] > STALL_TICKS) w->integ *= 0.5f;  /* just broke away: halve the breakaway ramp (zeroing it made the wheel stall again and stick-slip) */
             w->integ += SPD_KI * e * dt;
             stall_cnt[i] = 0u;
         } else if (++stall_cnt[i] > STALL_TICKS) {
@@ -199,18 +202,27 @@ static float Position(void)
         S1 = r1;  S2 = r2;  S3 = r3;  S4 = r4;
     }
 
-    int sum = S1 + S2 + S3 + S4;
-    if (sum == 0) {
-        lost_ms += 20u;
-        if (edge_side != 0) return (edge_side > 0) ? 3.0f : -3.0f;
-        return (last_e > 0.0f) ? 3.0f : -3.0f;
-    }
-    lost_ms = 0;
+    sens_bits = (uint8_t)((S1 << 3) | (S2 << 2) | (S3 << 1) | S4);
 
     if (S1 && !S4)      edge_side = -1;      /* outer-left sensor saw the line last */
     else if (S4 && !S1) edge_side =  1;      /* outer-right sensor saw the line last */
+    else if ((S2 || S3) && !S1 && !S4) edge_side = 0;   /* line back under the centre: forget the old edge */
 
-    return ((float)S1 * -3.0f + (float)S2 * -1.0f + (float)S3 * 1.0f + (float)S4 * 3.0f) / (float)sum;
+    int sum = S1 + S2 + S3 + S4;
+    if (sum >= 3)              wide_ms = 0u;
+    else if (wide_ms < 10000u) wide_ms += 20u;
+    if (sum == 0) {
+        lost_ms += 20u;
+        if (edge_side != 0) return (edge_side > 0) ? 3.0f : -3.0f;   /* search towards the side that saw the line last */
+        return (seen_e > 0.0f) ? 3.0f : -3.0f;                       /* else towards where the line was last seen */
+    }
+    lost_ms = 0;
+
+    /* white-line auto switch disabled: with the bar lying along a black line (S1 and S4 both black)
+       it would flip to white-line mode and invert every sensor */
+
+    seen_e = ((float)S1 * -3.0f + (float)S2 * -1.0f + (float)S3 * 1.0f + (float)S4 * 3.0f) / (float)sum;
+    return seen_e;
 }
 
 /* Outer loop: steering, every 20 ms */
@@ -226,57 +238,57 @@ static void steering_loop(void)
     if (e_int >  ei_max) e_int =  ei_max;
     if (e_int < -ei_max) e_int = -ei_max;
 
+    /* No spin in place any more. When the line is gone the robot keeps driving forward on an arc towards the
+       side where the line was last seen. The turn gets tighter the longer the line stays lost, and the side is
+       re-read every 20 ms, so the moment any sensor sees the line the normal follower takes over again
+       (an edge sensor on the other side simply steers back). */
+    bool lost   = (lost_ms > 0u);
+    if (lost && lost_ms < DROPOUT_MS) return;                    /* short dropout: keep the last wheel commands */
+    bool search = lost;                                          /* lost for longer than a dropout */
+    spinning = search;                                           /* for telemetry (p flag) */
 
-    /* A corner starts only when the line is really gone (all four sensors off for CORNER_LOST_MS).
-       Once started, the robot keeps spinning in the same direction until an inner sensor sees the line,
-       even if an outer sensor flickers on and off meanwhile. */
-    bool lost = (lost_ms > 0u);
-    if (lost && !spinning && lost_ms < CORNER_LOST_MS) return;   /* short dropout: keep the last wheel commands */
-    if (!spinning && lost_ms >= CORNER_LOST_MS) {
-        spinning = true;
-        spin_dir = (e > 0.0f) ? 1 : -1;                          /* latch the direction when the spin starts */
-    } else if (spinning && !lost && e > -3.0f && e < 3.0f) {
-        spinning = false;                                        /* an inner sensor sees the line: spin over */
+    if (search) {
+        corner_hold = CORNER_HOLD_MS;
+        corner_ms  += 20u;
+        corner_ang += gyro_rad * dt;
+        follow_ms   = 0u;
+    } else {
+        follow_ms += 20u;
+        if (follow_ms >= FOLLOW_RESET_MS) { corner_ms = 0u; corner_ang = 0.0f; }   /* a real recovery, not a glimpse */
+        if (corner_hold > 0u) corner_hold = (corner_hold > 20u) ? (corner_hold - 20u) : 0u;
     }
 
-    bool corner = spinning;
-
-	if (corner) {
-		corner_hold = CORNER_HOLD_MS;
-		corner_ms  += 20u;
-		corner_ang += gyro_rad * dt;
-	} else {
-		corner_ms  = 0u;
-		corner_ang = 0.0f;
-		if (corner_hold > 0u) corner_hold = (corner_hold > 20u) ? (corner_hold - 20u) : 0u;
-	}
-
-	float wl, wr;
-    if (corner) {
-        /* Spin on the spot: wheels opposite, so the robot turns about its axle and does not swing wide.
-           Both wheels are above the stall speed, so neither one sticks. */
-    	float s = (float)spin_dir * CORNER_SPIN_W;
-        wl =  s;
-        wr = -s;
+    float wl, wr;
+    if (search) {
+        float t    = (float)(lost_ms - DROPOUT_MS) * 0.001f;     /* seconds since the search began */
+        float fwd  = SEARCH_FWD;
+        float trn  = SEARCH_TURN + SEARCH_TURN_RAMP * t;
+        if (trn > SEARCH_TURN_MAX) trn = SEARCH_TURN_MAX;
+        float dir  = (e > 0.0f) ? 1.0f : -1.0f;                  /* +1: line left to the right, turn right */
+        wl = fwd + dir * trn;
+        wr = fwd - dir * trn;
     } else {
         float d_term = 0.0f;
         if (corner_hold > 0u) {
             heading = 0.0f;                              /* clean heading for the next straight */
-            d_term  = CORNER_KG * gyro_rad;              /* brake the leftover spin */
+            d_term  = CORNER_KG * gyro_rad;              /* brake the leftover turn */
         } else {
             d_term = TURN_KD_H * heading;
         }
         if (d_term >  D_TERM_MAX) d_term =  D_TERM_MAX;
         if (d_term < -D_TERM_MAX) d_term = -D_TERM_MAX;
+        if (corner_hold == 0u) d_term *= (1.0f - fabsf(e) / 3.0f);   /* heading spring fades out as the line nears the edge: on a curve it fought the sensors */
 
-        float turn = TURN_KP * e + TURN_KI * e_int + d_term;
-        if (corner_hold == 0u) {                         /* line only under an outer sensor: steer back hard */
-		   if (e >= 3.0f)       turn += TURN_BOOST;
-		   else if (e <= -3.0f) turn -= TURN_BOOST;
-	    }
-        float base = BASE_W * (1.0f - 0.12f * fabsf(e));   /* slow down as the line moves to the edge */
+        float turn = TURN_KP * e + TURN_KP2 * e * fabsf(e) + TURN_KI * e_int + d_term;
+        if (e >= 3.0f)       turn += TURN_BOOST;         /* line only under an outer sensor: steer back hard */
+        else if (e <= -3.0f) turn -= TURN_BOOST;
+        float base = BASE_W * (1.0f - SLOW_PER_E * fabsf(e));   /* slow down as the line moves to the edge */
         wl = base + turn;
         wr = base - turn;
+        if (wl < W_MIN_FOLLOW) wl = W_MIN_FOLLOW;
+        if (wr < W_MIN_FOLLOW) wr = W_MIN_FOLLOW;
+        if (wl > W_FOLLOW_MAX) wl = W_FOLLOW_MAX;        /* no speed burst after a hard steer */
+        if (wr > W_FOLLOW_MAX) wr = W_FOLLOW_MAX;
     }
 
     last_e = e;
@@ -386,7 +398,7 @@ static void set_start(bool on)
 {
     start_on = on;
     if (on) {
-        e_int = 0.0f; heading = 0.0f; lost_ms = 0; last_e = 0.0f; game_mode = 0; corner_ms = 0u; corner_ang = 0.0f; corner_hold = 0u; edge_side = 0; spinning = false; spin_dir = 0;
+        e_int = 0.0f; heading = 0.0f; lost_ms = 0; last_e = 0.0f; game_mode = 0; corner_ms = 0u; corner_ang = 0.0f; corner_hold = 0u; edge_side = 0; seen_e = 0.0f; spinning = false; follow_ms = 0u; wide_ms = 10000u;
     } else {
         stop_all();
     }
@@ -431,11 +443,14 @@ static void telemetry(uint32_t now)
     if (!start_on && mode == 0u) return;
     if (huart1.gState != HAL_UART_STATE_READY) return;
 
-    int n = snprintf(tx_buf, sizeof(tx_buf), "e%d g%d h%d L%d/%d R%d/%d s%d\r\n",
+    int n = snprintf(tx_buf, sizeof(tx_buf), "e%d g%d h%d L%d/%d R%d/%d s%d b%d%d%d%d p%d w%d\r\n",
                      (int)(last_e * 10.0f), (int)(gyro_rad * 100.0f), (int)(heading * 100.0f),
                      (int)(wheel[LEFT].ref * 10.0f),  (int)(wheel[LEFT].meas * 10.0f),
                      (int)(wheel[RIGHT].ref * 10.0f), (int)(wheel[RIGHT].meas * 10.0f),
-                     slip ? 1 : 0);
+                     slip ? 1 : 0,
+                     (sens_bits >> 3) & 1, (sens_bits >> 2) & 1, (sens_bits >> 1) & 1, sens_bits & 1,
+                     spinning ? 1 : 0,
+                     (wide_ms <= SHARP_WINDOW_MS) ? 1 : 0);
     if (n > 0) HAL_UART_Transmit_IT(&huart1, (uint8_t *)tx_buf, (uint16_t)n);
 }
 

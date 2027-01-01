@@ -62,15 +62,24 @@ extern UART_HandleTypeDef huart1;
 
 /* Behaviour */
 #define LINE_LOST_STOP_MS  1500u
-#define TELEMETRY_MS       250u
+#define TELEMETRY_MS       120u
 
+#define TURN_KP2           0.20f     /* extra gain that grows with |e|: e*|e|*KP2, small on straights, strong on curves */
+#define W_MIN_FOLLOW       2.5f      /* while following, no wheel goes below this (a wheel near 0 sticks and restarts late) */
+#define FOLLOW_RESET_MS    500u      /* following this long without a spin clears the spin angle and time */
 #define D_TERM_MAX         2.0f      /* limit of the heading (damping) term, rad/s */
 #define CORNER_HOLD_MS     400u      /* after a corner: heading term off, gyro braking on, for this long */
-#define CORNER_SPIN_W      4.5f      /* each wheel, opposite directions: spin on the spot at a corner, rad/s */
+#define SEARCH_FWD         0.5f      /* line lost: average wheel speed while it turns to look for the line, rad/s (0 = spin on the spot) */
+#define SEARCH_TURN        4.5f      /* line lost: differential, each wheel +-, rad/s. 4.5 is about 2.3 rad/s of turning */
+#define SEARCH_TURN_RAMP   1.0f      /* the turn grows by this much per second of lost line */
+#define SEARCH_TURN_MAX    5.5f
+#define W_FOLLOW_MAX       7.5f      /* no wheel above this while following */
+#define SLOW_PER_E         0.20f     /* base speed drops by this fraction per unit of |e| */
 #define CORNER_KG          1.0f      /* braking of the leftover spin after the corner, turn per rad/s of gyro */
+#define DROPOUT_MS         60u       /* a loss shorter than this is a dropout: keep the last wheel commands */
+#define SHARP_WINDOW_MS    500u      /* a sample with 3 or more sensors black counts as a sharp corner for this long */
 #define CORNER_MAX_MS      2500u     /* give up: stay at a corner (line lost) longer than this */
-#define CORNER_MAX_RAD     4.0f      /* give up: turned more than this (about 230 deg) without finding the line */
-#define CORNER_LOST_MS     40u
+#define CORNER_MAX_RAD     2.4f      /* give up: turned more than this (about 137 deg) without finding the line = end of track */
 
 /* ======================= Internal types ======================= */
 
@@ -78,18 +87,31 @@ extern UART_HandleTypeDef huart1;
 #define DEG2RAD            0.0174533f
 #define TWO_PI_F           6.2831853f
 
-#define STALL_RAMP         1500.0f   /* duty per second added while a wheel is stalled */
-#define STALL_TICKS        15u       /* 10 ms ticks without encoder pulses before the ramp starts */
+#define STALL_RAMP         3000.0f   /* duty per second added while a wheel is stalled */
 #define REV_DUTY           600.0f    /* duty while a wheel brakes to reverse */
 #define REV_DONE_W         1.0f      /* below this speed the wheel has stopped and starts the other way */
+#define REV_MAX_TICKS      10u       /* the reversal brake never lasts longer than this many 10 ms ticks: meas is a magnitude, so after the wheel
+                                        crosses zero it still looks fast and the brake could hold 600 duty (about 10 rad/s) for seconds */
 #define REV_MIN_REF        3.0f      /* only brake for real reversals, not for a small negative reference */
+#define STALL_TICKS        8u        /* 10 ms ticks without encoder pulses before the ramp starts */
 
-#define BASE_W             6.0f
+#define BASE_W             6.5f
 #define TURN_KP            0.28f     /* rad/s per sensor unit */
-#define TURN_KI            0.05f      /* rad/s per (unit * s) */
+#define TURN_KI            0.05f     /* rad/s per (unit * s) */
 #define TURN_KD_H          6.1f      /* rad/s per rad of gyro heading (= Kd * v) */
-#define TURN_BOOST         3.5f
+#define TURN_BOOST         1.5f
 #define TURN_I_LIMIT       1.0f      /* rad/s */
+
+static uint32_t corner_hold;
+static uint32_t wide_ms;       /* time since 3 or more sensors saw black at once (capped) */
+static bool     spinning;      /* a corner spin is in progress */
+static uint32_t follow_ms;     /* time spent following since the last spin */
+static uint8_t  sens_bits;      /* S1..S4 as bits 3..0, for telemetry */
+static float    seen_e;         /* e at the last sample where the line was visible */
+static int8_t   edge_side;     /* last outer sensor that saw the line: -1 = left (S1), +1 = right (S4), 0 = none yet */
+static uint32_t corner_ms;
+static float    corner_ang;
+
 
 typedef struct {
     TIM_HandleTypeDef *pwm_tim;
@@ -137,14 +159,6 @@ static uint8_t           rx_byte;
 static volatile uint8_t  rx_buf[32];              /* received commands, filled by the interrupt */
 static volatile uint8_t  rx_head, rx_tail;
 
-static uint32_t corner_hold;
-static int8_t   edge_side;
-static bool     spinning;      /* a corner spin is in progress */
-static int8_t   spin_dir;      /* latched direction of the current spin: +1 right, -1 left */
-static uint32_t corner_ms;
-static float    corner_ang;
-
-
 static bool     start_on;          /* line-following enabled */
 static uint8_t  mode;              /* 0 = line following, 1 = Bluetooth */
 static uint8_t  game_mode;         /* 0 = black line, 1 = white line */
@@ -158,7 +172,7 @@ static float    heading;           /* leaky-integrated heading, rad */
 static bool     slip;
 static uint32_t last_imu_ms;
 
-static char     tx_buf[96];
+static char     tx_buf[128];
 
 /* Call once after all MX_..._Init() functions (USER CODE BEGIN 2). */
 void Robot_Init(void);
