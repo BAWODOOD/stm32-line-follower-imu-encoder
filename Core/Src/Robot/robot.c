@@ -214,7 +214,12 @@ static void steering_loop(void)
     if (e_int >  ei_max) e_int =  ei_max;
     if (e_int < -ei_max) e_int = -ei_max;
 
-    bool corner = (e >= 3.0f) || (e <= -3.0f);   /* only the outer sensor sees the line, or the line is lost */
+//    bool corner = (e >= 3.0f) || (e <= -3.0f);   /* only the outer sensor sees the line, or the line is lost */
+    /* A corner is only when the line is really gone (all four sensors off), not when just an outer
+           sensor sees it: that is the robot drifting and must be steered back, not spun. */
+	bool lost   = (lost_ms > 0u);
+	bool corner = (lost_ms >= CORNER_LOST_MS);
+	if (lost && !corner) return;                 /* short dropout: keep the last wheel commands */
 
     if (corner) {
         corner_hold = CORNER_HOLD_MS;
@@ -245,6 +250,10 @@ static void steering_loop(void)
         if (d_term < -D_TERM_MAX) d_term = -D_TERM_MAX;
 
         float turn = TURN_KP * e + TURN_KI * e_int + d_term;
+        if (corner_hold == 0u) {                         /* line only under an outer sensor: steer back hard */
+		   if (e >= 3.0f)       turn += TURN_BOOST;
+		   else if (e <= -3.0f) turn -= TURN_BOOST;
+	    }
         float base = BASE_W * (1.0f - 0.12f * fabsf(e));   /* slow down as the line moves to the edge */
         wl = base + turn;
         wr = base - turn;

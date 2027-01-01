@@ -70,6 +70,7 @@ extern UART_HandleTypeDef huart1;
 #define CORNER_KG          1.0f      /* braking of the leftover spin after the corner, turn per rad/s of gyro */
 #define CORNER_MAX_MS      2500u     /* give up: stay at a corner (line lost) longer than this */
 #define CORNER_MAX_RAD     4.0f      /* give up: turned more than this (about 230 deg) without finding the line */
+#define CORNER_LOST_MS     40u
 
 /* ======================= Internal types ======================= */
 
